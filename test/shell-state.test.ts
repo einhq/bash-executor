@@ -10,6 +10,12 @@ Deno.test('a tilde is expanded as the word runs, with HOME as it is then', async
   assertEquals(result.stdout, '/h1 /h1/a a=/h1:/h1/b\n/h2\n/h2/c:/h2 ~ ~\n');
 });
 
+Deno.test('a tilde inside $( ) and ` ` is expanded as one outside is', async () => {
+  const result = await run('HOME=/h; echo a=$(echo ~/p) b="$(echo ~)" c=`echo ~u/x`');
+
+  assertEquals(result.stdout, 'a=/h/p b=/h c=~u/x\n');
+});
+
 Deno.test('cd goes where its expanded word says: a quoted ~, or one no user has, is a name', async () => {
   const shell = new TestShell();
 
