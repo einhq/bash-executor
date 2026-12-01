@@ -321,3 +321,33 @@ Deno.test('[[ =~ ]] as bash reads the expression', async () => {
   );
   assertEquals(result.stdout, '[]\nm\nb\nq\nn\n');
 });
+
+Deno.test('[[ ]] file tests ask the host, as test does', async (t) => {
+  class AskedShell extends TestShell {
+    asked: string[] = [];
+
+    override async testPath(ctx: Parameters<TestShell['testPath']>[0], path: string, op: string, other?: string): Promise<boolean> {
+      this.asked.push([op, path, other].filter((part) => part !== undefined).join(' '));
+      return op === 'FD_IS_TERMINAL' ? await (path === '1') : await super.testPath(ctx, path, op);
+    }
+  }
+
+  await t.step('-e, -a and -f', async () => {
+    const shell = new AskedShell();
+    assertEquals((await shell.runAndCapture('[[ -e / ]] && [[ -a / ]] && ! [[ -f /nothing ]]')).exitCode, 0);
+    assertEquals(shell.asked, ['EXISTS /', 'EXISTS /', 'REGULAR_FILE /nothing']);
+  });
+
+  await t.step('-t takes a descriptor number, spaces around it allowed, and is false of anything else', async () => {
+    const shell = new AskedShell();
+    const result = await shell.runAndCapture('[[ -t 1 ]]; echo $?; [[ -t " 1 " ]]; echo $?; [[ -t 2 ]]; echo $?; [[ -t one ]]; echo $?');
+    assertEquals(result.stdout, '0\n0\n1\n1\n');
+    assertEquals(shell.asked, ['FD_IS_TERMINAL 1', 'FD_IS_TERMINAL 1', 'FD_IS_TERMINAL 2']);
+  });
+
+  await t.step('-nt, -ot and -ef', async () => {
+    const shell = new AskedShell();
+    await shell.runAndCapture('[[ a -nt b ]]; [[ a -ot b ]]; [[ a -ef b ]]');
+    assertEquals(shell.asked, ['NEWER_THAN a b', 'OLDER_THAN a b', 'SAME_DEVICE_AND_INODE a b']);
+  });
+});

@@ -96,6 +96,7 @@ import {
   type ExecContextIf,
   type ExecSyncResult,
   type ExecuteAndCaptureOptions,
+  PATH_TEST_OPERATOR_MAP,
   QUOTED_LIST_MARK,
   SHELL_OPTION_FLAG_MAP,
   type ShellIf,
@@ -5052,34 +5053,11 @@ export class AstExecutor {
       return await this.isParameterSet(arg, ctx, params);
     }
 
-    // File tests: the host's `test` command answers them
-    const fileTestOps = new Set([
-      '-e',
-      '-f',
-      '-d',
-      '-r',
-      '-w',
-      '-x',
-      '-s',
-      '-L',
-      '-h',
-      '-b',
-      '-c',
-      '-p',
-      '-S',
-      '-g',
-      '-u',
-      '-k',
-      '-O',
-      '-G',
-      '-N',
-      '-t',
-      '-a', // -a FILE is file test (different from -a in [ ] logical context)
-    ]);
+    // File tests, `-t fd` among them: the host answers them, as it does `test`'s
+    if (op === '-a' || op in PATH_TEST_OPERATOR_MAP) {
+      if (op === '-t' && !/^[ \t\n]*[-+]?[0-9]+[ \t\n]*$/.test(arg)) return false;
 
-    if (fileTestOps.has(op)) {
-      const code = await this.shell.execute(ctx, 'test', [op, arg], {});
-      return code === 0;
+      return await this.fileTest(ctx, op, op === '-t' ? arg.trim() : arg);
     }
 
     throw new UnsupportedOperatorError(op, 'unary', this.getSourceLocation(node), this.currentSource);
@@ -5181,14 +5159,19 @@ export class AstExecutor {
       }
     }
 
-    // File comparison operators - delegate to shell
+    // File comparisons, which the host answers
     if (op === '-nt' || op === '-ot' || op === '-ef') {
-      const right = await this.expandConditionalWord(node.right, ctx);
-      const code = await this.shell.execute(ctx, 'test', [left, op, right], {});
-      return code === 0;
+      return await this.fileTest(ctx, op, left, await this.expandConditionalWord(node.right, ctx));
     }
 
     throw new UnsupportedOperatorError(op, 'binary', this.getSourceLocation(node), this.currentSource);
+  }
+
+  /** A `[[ ]]` file test, which only the host can answer. */
+  private async fileTest(ctx: ExecContextIf, op: string, path: string, other?: string): Promise<boolean> {
+    if (!this.shell.testPath) throw new Error(`'${op}' could not be evaluated, testPath is not defined in shell`);
+
+    return await this.shell.testPath(ctx, path, PATH_TEST_OPERATOR_MAP[op === '-a' ? '-e' : op], other);
   }
 
   /**
