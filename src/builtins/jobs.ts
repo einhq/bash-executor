@@ -69,9 +69,27 @@ export const jobsBuiltin: BuiltinHandler = async (ctx: ExecContextIf, args: stri
   return { code: stderr ? 1 : 0, stdout: stdout || undefined, stderr: stderr || undefined };
 };
 
+/** `promise`, or a throw of the signal's reason once it aborts, if that comes first. */
+async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return await promise;
+
+  const aborted = Promise.withResolvers<never>();
+  const abort = () => aborted.reject(signal.reason);
+
+  if (signal.aborted) abort();
+  else signal.addEventListener('abort', abort, { once: true });
+
+  try {
+    return await Promise.race([promise, aborted.promise]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 /**
  * wait [-n] [-p var] [id …]: for the jobs given, by pid or spec, or for all;
  * the status of the last, or 0 for all. `-n` waits for whichever ends first.
+ * An abort of the context ends it, whatever the jobs do.
  */
 export const waitBuiltin: BuiltinHandler = async (ctx: ExecContextIf, args: string[]): Promise<BuiltinResult> => {
   const table = ctx.getJobTable();
@@ -111,7 +129,8 @@ export const waitBuiltin: BuiltinHandler = async (ctx: ExecContextIf, args: stri
       return { code: 127, stderr: stderr || undefined };
     }
 
-    const [job, status] = await Promise.race(waiting.map((job) => job.done.then((status): [Job, number] => [job, status])));
+    const first = Promise.race(waiting.map((job) => job.done.then((status): [Job, number] => [job, status])));
+    const [job, status] = await untilAborted(first, ctx.getAbortSignal());
 
     table.remove(job);
 
@@ -123,7 +142,7 @@ export const waitBuiltin: BuiltinHandler = async (ctx: ExecContextIf, args: stri
   let status = 0;
 
   for (const job of waiting) {
-    status = await job.done.catch(() => 1);
+    status = await untilAborted(job.done.catch(() => 1), ctx.getAbortSignal());
     table.remove(job);
 
     if (variable) ctx.setParams({ [variable]: job.pid });

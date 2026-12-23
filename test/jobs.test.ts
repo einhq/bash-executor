@@ -1,4 +1,4 @@
-import { assertEquals, assertStringIncludes } from '@std/assert';
+import { assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
 import { JobShell } from './lib/job-shell.ts';
 import { TestShell } from './lib/test-shell.ts';
 
@@ -56,6 +56,40 @@ Deno.test('job control through the host', async (t) => {
     assertEquals(result.stdout, '1000\n');
     assertEquals(result.signals, ['disown 1000', 'TERM 1000']);
   });
+});
+
+Deno.test('an abort of the context ends a wait, whatever the jobs do', async (t) => {
+  for (const wait of ['wait', 'wait -n', 'wait $!']) {
+    await t.step(wait, async () => {
+      const shell = new JobShell();
+      const abort = new AbortController();
+      const jobEnds = Promise.withResolvers<void>();
+      const waiting = Promise.withResolvers<void>();
+
+      shell.mockCommand('job', async () => {
+        await jobEnds.promise;
+        return { code: 0 };
+      });
+      shell.mockCommand('mark', async () => {
+        waiting.resolve();
+        return { code: 0 };
+      });
+      shell.ctx.setAbortSignal(abort.signal);
+
+      const ended = shell.runAndCapture(`job & mark; ${wait}; echo after`);
+
+      await waiting.promise;
+      // A turn of the event loop, for the script to reach the `wait`
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      abort.abort(new Error('hung up'));
+
+      await assertRejects(() => ended, Error, 'hung up');
+      assertEquals(shell.getStdout(), '');
+
+      jobEnds.resolve();
+      await Promise.all(shell.started);
+    });
+  }
 });
 
 Deno.test('without job control in the host, the job builtins are not there', async () => {
