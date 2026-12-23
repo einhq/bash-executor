@@ -311,7 +311,11 @@ function timeParts(seconds: number, timeZone?: string) {
   // The zone's offset: its wall clock read as UTC, less the moment itself
   const offset = Math.round((Date.UTC(year, month - 1, day, hour, minute, second) - Math.floor(seconds) * 1000) / 60000);
 
-  return { year, month, day, hour, minute, second, weekday: parts.weekday, zone: parts.timeZoneName, offset };
+  // `EST5EDT` names itself: its standard time, that many hours behind UTC, and its summer time
+  const posix = timeZone?.match(/^([A-Za-z]{3,})([+-]?\d{1,2})([A-Za-z]{3,})$/);
+  const zone = posix ? (offset === -60 * Number(posix[2]) ? posix[1] : posix[3]) : parts.timeZoneName;
+
+  return { year, month, day, hour, minute, second, weekday: parts.weekday, zone, offset };
 }
 
 /**

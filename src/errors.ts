@@ -257,12 +257,17 @@ export class ReadonlyVariableError extends CommandAbortError {
 }
 
 /**
- * A redirection that could not be made: `< missing`, `> /no/dir/x`. It fails
- * the one command it was for, which does not run, with status 1.
+ * A redirection that could not be made, `< missing`, `> /no/dir/x`, or whose
+ * file could not be written to its end. It fails the one command it was for,
+ * with status 1; a command whose redirection is refused does not run.
  */
 export class RedirectionError extends BashExecutorError {
   /** Where stderr pointed when the redirection was refused, the ones before it applied: `2>&1 >&7` says it into the pipe */
   stderr?: string;
+  /** Whether stderr appended there, `2>>log` */
+  stderrAppend?: boolean;
+  /** The exit, return, break or continue the command ended in before its file failed, which still stands */
+  control?: number;
 
   constructor(message: string, code = 'E_REDIRECTION') {
     super(message, { code });

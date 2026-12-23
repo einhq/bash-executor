@@ -1,4 +1,5 @@
 import { assertEquals } from '@std/assert';
+import type { ExecContextIf } from '../mod.ts';
 import { TestShell } from './lib/test-shell.ts';
 
 Deno.test('Stdout Redirection', async (t) => {
@@ -460,5 +461,112 @@ Deno.test('descriptors exec opened, moved and missing', async (t) => {
     const result = await new TestShell().runAndCapture('echo x >&7; echo "st=$?"');
     assertEquals(result.stdout, 'st=1\n');
     assertEquals(result.stderr, '7: Bad file descriptor\n');
+  });
+});
+
+/** A shell with files the host will not open, under /ro, and ones it cannot write to their end, under /full. */
+class RefusingShell extends TestShell {
+  /** The files opened, in order. */
+  opened: string[] = [];
+
+  override async testPath(ctx: ExecContextIf, path: string, op: string): Promise<boolean> {
+    return /^\/(ro|full)(\/|$)/.test(path) || await super.testPath(ctx, path, op);
+  }
+
+  async openToFile(ctx: ExecContextIf, pipe: string, path: string, append: boolean): Promise<{ copied: Promise<void> }> {
+    if (path.startsWith('/ro/')) throw new Error('read-only mount');
+
+    this.opened.push(path);
+
+    return await { copied: this.copy(ctx, pipe, path, append) };
+  }
+
+  private async copy(ctx: ExecContextIf, pipe: string, path: string, append: boolean): Promise<void> {
+    if (path.startsWith('/full/')) throw new Error('no space left');
+
+    await super.pipeToFile(ctx, pipe, path, append);
+  }
+}
+
+/** One whose host does not say whether a file opened before the command runs. */
+class LateShell extends TestShell {
+  override async pipeToFile(ctx: ExecContextIf, pipe: string, path: string, append: boolean): Promise<void> {
+    if (path.startsWith('/tmp/ro')) throw new Error('read-only mount');
+
+    await super.pipeToFile(ctx, pipe, path, append);
+  }
+}
+
+Deno.test('a file the host refuses fails the command, and the script goes on', async (t) => {
+  const run = async (script: string, shell: TestShell = new RefusingShell()) => {
+    const { exitCode: code, stdout, stderr } = await shell.runAndCapture(script);
+
+    return { code, stdout, stderr };
+  };
+
+  await t.step('a command, a builtin and a redirection alone have status 1', async () => {
+    assertEquals(await run('echo x > /ro/x; echo "st=$?"; > /ro/y; echo "st=$?"; echo x >> /ro/z || echo or'), {
+      code: 0,
+      stdout: 'st=1\nst=1\nor\n',
+      stderr: '/ro/x: read-only mount\n/ro/y: read-only mount\n/ro/z: read-only mount\n',
+    });
+  });
+
+  await t.step('the command does not run', async () => {
+    assertEquals((await run('x=1; f() { x=2; }; f > /ro/x; { x=3; } > /ro/x; for i in 1; do x=4; done > /ro/x; if true; then x=5; fi 2> /ro/x; echo $x')).stdout, '1\n');
+  });
+
+  await t.step("a function's own redirection fails its call", async () => {
+    assertEquals((await run('x=1; f() { x=2; } > /ro/x; f; echo "$? $x"; (echo hi) > /ro/x; echo $?')).stdout, '1 1\n1\n');
+  });
+
+  await t.step('set -e ends the script there, and ! turns the status round', async () => {
+    assertEquals(await run('! echo x > /ro/x; echo "st=$?"; set -e; echo x > /ro/x; echo not reached'), {
+      code: 1,
+      stdout: 'st=0\n',
+      stderr: '/ro/x: read-only mount\n/ro/x: read-only mount\n',
+    });
+  });
+
+  await t.step('it is said where stderr pointed as the redirection was made', async () => {
+    const shell = new RefusingShell();
+    const { stdout, stderr } = await run('echo x 2>/tmp/err >/ro/a; echo x >/ro/b 2>/tmp/other; echo x 2>&1 >/ro/c; echo x &>/ro/d; echo x 2>/ro/e >/ro/f', shell);
+
+    assertEquals(shell.getFile('/tmp/err'), '/ro/a: read-only mount\n');
+    assertEquals(stdout, '/ro/c: read-only mount\n');
+    assertEquals(stderr, '/ro/b: read-only mount\n/ro/d: read-only mount\n/ro/e: read-only mount\n');
+  });
+
+  await t.step('2>> keeps what the file had', async () => {
+    const shell = new RefusingShell();
+    shell.setFile('/tmp/log', 'before\n');
+    await run('echo x 2>>/tmp/log >/ro/a; echo x 2>>/tmp/log >&7', shell);
+
+    assertEquals(shell.getFile('/tmp/log'), 'before\n/ro/a: read-only mount\n7: Bad file descriptor\n');
+  });
+
+  await t.step('a write that fails under way fails the command too', async () => {
+    const shell = new RefusingShell();
+    const { stdout, stderr } = await run('echo x > /full/x; echo "st=$?"; { echo kept >&2; echo x; } 2>/tmp/log >/full/y; echo "st=$?"', shell);
+
+    assertEquals(stdout, 'st=1\nst=1\n');
+    assertEquals(stderr, '/full/x: no space left\n');
+    assertEquals(shell.getFile('/tmp/log'), 'kept\n/full/y: no space left\n');
+  });
+
+  await t.step('an exit, a return or a break in it still stands', async () => {
+    assertEquals(await run('f() { { return 4; } > /full/x; echo no; }; f; echo $?; for i in 1 2; do { break; } > /full/x; echo no; done; { exit 3; } > /full/x; echo no'), {
+      code: 3,
+      stdout: '4\n',
+      stderr: '/full/x: no space left\n'.repeat(3),
+    });
+  });
+
+  await t.step('without openToFile it fails the command all the same', async () => {
+    assertEquals(await run('echo x > /tmp/ro; echo "st=$?"; { echo x; } > /tmp/ro; echo "st=$?"', new LateShell()), {
+      code: 0,
+      stdout: 'st=1\nst=1\n',
+      stderr: '/tmp/ro: read-only mount\n/tmp/ro: read-only mount\n',
+    });
   });
 });

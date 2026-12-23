@@ -660,16 +660,19 @@ export class RealShell implements ShellIf {
   }
 
   async pipeToFile(ctx: ExecContextIf, pipe: string, path: string, append: boolean): Promise<void> {
-    let file: Deno.FsFile | null = null;
+    await (await this.openToFile(ctx, pipe, path, append)).copied;
+  }
 
-    try {
-      Deno.umask(ctx.getUmask());
-      file = await Deno.open(this.path(ctx, path), { write: true, create: true, append, truncate: !append });
-    } catch (err) {
-      await this.error(`${path}: ${describe(err)}`);
-    }
+  async openToFile(ctx: ExecContextIf, pipe: string, path: string, append: boolean): Promise<{ copied: Promise<void> }> {
+    Deno.umask(ctx.getUmask());
 
-    // Drain the pipe even when the file could not be opened, or the writer blocks
+    const file = await Deno.open(this.path(ctx, path), { write: true, create: true, append, truncate: !append });
+
+    return { copied: this.copyToFile(pipe, file) };
+  }
+
+  /** Everything written to `pipe`, up to its end, into `file`, which is then closed. */
+  private async copyToFile(pipe: string, file: Deno.FsFile): Promise<void> {
     const source = this.pipes.get(pipe);
 
     try {
@@ -680,12 +683,10 @@ export class RealShell implements ShellIf {
           break;
         }
 
-        if (file) {
-          await this.writeAll(file, chunk);
-        }
+        await this.writeAll(file, chunk);
       }
     } finally {
-      file?.close();
+      file.close();
     }
   }
 

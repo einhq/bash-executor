@@ -130,6 +130,11 @@ functions included.
 `noclobber` needs the `testPath` callback on `ShellIf` to know whether a file is
 there; without one it cannot refuse.
 
+A redirection whose file the host cannot open, `echo x > /read-only/x`, fails its
+command with status 1 and the script goes on. With the `openToFile` callback on
+`ShellIf` the command does not run then, as in bash; with `pipeToFile` alone it has
+started by the time the host refuses.
+
 `monitor`, `notify` and `ignoreeof` are recorded for the host to read off the
 context and act on — job control, background-job reports and what Ctrl-D does at
 a prompt are the host shell's, not the executor's.

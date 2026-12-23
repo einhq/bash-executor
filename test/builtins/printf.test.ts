@@ -281,5 +281,8 @@ Deno.test("printf: C conversions on 64-bit integers, * widths, and bash's own", 
     ctx.setEnv({ TZ: 'EST5EDT' });
     const result = await printfBuiltin(ctx, ['%(%F %r %Z %z)T', '1275250155'], mockShell, noopExecute);
     assertEquals(result.stdout, '2010-05-30 04:09:15 PM EDT -0400');
+
+    const winter = await printfBuiltin(ctx, ['%(%F %Z %z)T', '1264950555'], mockShell, noopExecute);
+    assertEquals(winter.stdout, '2010-01-31 EST -0500');
   });
 });

@@ -383,6 +383,22 @@ export interface ShellIf {
   pipeToFile: (ctx: ExecContextIf, pipe: string, path: string, append: boolean) => Promise<void>;
 
   /**
+   * What `pipeToFile` does, in two steps: it answers once the file is open for
+   * writing, and `copied` settles once everything in the pipe up to its end is in
+   * the file and the file is closed. A file that cannot be opened rejects, and
+   * the command it was for does not run.
+   *
+   * Optional: without it `pipeToFile` is used, and a command runs before its
+   * host has said whether the file can be opened.
+   * @param {ExecContextIf} ctx - The execution context.
+   * @param {string} pipe - The pipe name to read from.
+   * @param {string} path - The file path to write to.
+   * @param {boolean} append - Whether to append to the file or overwrite.
+   * @returns {Promise<{ copied: Promise<void> }>}
+   */
+  openToFile?: (ctx: ExecContextIf, pipe: string, path: string, append: boolean) => Promise<{ copied: Promise<void> }>;
+
+  /**
    * Opens an existing path as a file descriptor with the given mode.
    * Unlike pipeOpen which creates a new ephemeral pipe, this opens an existing resource.
    * @param {ExecContextIf} ctx - The execution context.

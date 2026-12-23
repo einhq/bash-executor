@@ -332,6 +332,12 @@ function handled<T>(promise: Promise<T>): Promise<T> {
   return promise;
 }
 
+/** A pipe being copied into the file a command's output is redirected to, and why it failed once it has. */
+type FileCopy = { pipe: string; done: Promise<void>; failure?: unknown };
+
+/** Where a context's stderr pointed, and whether it appended there. */
+type StderrTarget = { name: string; append: boolean };
+
 /** One end of a pipeline's pipe, and the background jobs that hold it besides its stage. */
 type PipeEnd = { pipe: string; jobs: Set<Promise<unknown>> };
 
@@ -2112,7 +2118,10 @@ export class AstExecutor {
       return await this.applyEachRedirection(ctx, redirects, subs, opts);
     } catch (err) {
       // The complaint goes where stderr points by then, as bash's does
-      if (err instanceof RedirectionError && err.stderr === undefined) err.stderr = ctx.getStderr();
+      if (err instanceof RedirectionError && err.stderr === undefined) {
+        err.stderr = ctx.getStderr();
+        err.stderrAppend = ctx.getStderrAppend();
+      }
 
       throw err;
     }
@@ -2401,25 +2410,33 @@ export class AstExecutor {
   }
 
   /**
-   * The host's fdOpen, a failure said as a redirection's, `/dev/tty: No such
-   * device or address`, rather than ending the script.
+   * The host's fdOpen, a failure said as a redirection's (`fileFailure`).
    */
   private async openFile(ctx: ExecContextIf, target: string, mode: string, fd?: string): Promise<string> {
     try {
       return await this.shell.fdOpen!(ctx, target, mode, fd);
     } catch (err) {
-      if (err instanceof RedirectionError || !(err instanceof Error)) throw err;
-
-      const reason = err instanceof Deno.errors.NotFound
-        ? 'No such file or directory'
-        : err instanceof Deno.errors.PermissionDenied
-        ? 'Permission denied'
-        : err instanceof Deno.errors.IsADirectory
-        ? 'Is a directory'
-        : err.message.replace(/ \(os error \d+\).*$/s, '');
-
-      throw new RedirectionError(`${target}: ${reason}`);
+      throw this.fileFailure(ctx, target, err);
     }
+  }
+
+  /**
+   * What the host threw for a file it could not open or write, as the
+   * redirection's failure, `/dev/tty: No such device or address`: it fails the
+   * command rather than ending the script. An abort and a broken pipe do end it.
+   */
+  private fileFailure(ctx: ExecContextIf, target: string, err: unknown): unknown {
+    if (err instanceof RedirectionError || err instanceof BrokenPipeError || !(err instanceof Error) || ctx.getAbortSignal()?.aborted) return err;
+
+    const reason = err instanceof Deno.errors.NotFound
+      ? 'No such file or directory'
+      : err instanceof Deno.errors.PermissionDenied
+      ? 'Permission denied'
+      : err instanceof Deno.errors.IsADirectory
+      ? 'Is a directory'
+      : err.message.replace(/ \(os error \d+\).*$/s, '');
+
+    return new RedirectionError(`${target}: ${reason}`);
   }
 
   /** `N<&M-`, `N>&M-`: N becomes what M was, and M is closed — for the command alone when `local`. */
@@ -2509,13 +2526,23 @@ export class AstExecutor {
   }
 
   /**
+   * Where stderr pointed as a context's stdout and stderr were redirected to a
+   * file: a file that cannot be opened is said there, `2>&1 >/ro/x` into the pipe.
+   */
+  private stderrBefore = new WeakMap<ExecContextIf, { stdout?: StderrTarget; stderr?: StderrTarget }>();
+
+  /**
    * `N>file`, for one command when `local`. A descriptor above 2 lands here only
    * when the host cannot open files, and so points at the path itself.
    */
   private redirectOutput(ctx: ExecContextIf, fd: string | undefined, target: string, append: boolean, local = false): void {
+    const stderr = { name: ctx.getStderr(), append: ctx.getStderrAppend() };
+
     if (fd === '2') {
+      this.stderrBefore.set(ctx, { ...this.stderrBefore.get(ctx), stderr });
       ctx.redirectStderr(target, append);
     } else if (fd === undefined || fd === '1') {
+      this.stderrBefore.set(ctx, { ...this.stderrBefore.get(ctx), stdout: stderr });
       ctx.redirectStdout(target, append);
     } else {
       ctx.redirectFd(fd, target, local);
@@ -2755,10 +2782,10 @@ export class AstExecutor {
     try {
       return await this.runCommand(node, parentCtx);
     } catch (err) {
-      // `set -C` refusing a redirection fails this command and nothing else —
+      // A redirection that is refused fails this command and nothing else —
       // the shell carries on, and errexit gets its say like any other failure.
       // `!` turns that failure round too: `! ls >unwritable` is 0
-      return await this.noClobberStatus(err, parentCtx, node.bang);
+      return await this.redirectionStatus(err, parentCtx, node.bang);
     }
   }
 
@@ -3307,32 +3334,22 @@ export class AstExecutor {
    * @param extraPipes - Pipes the caller opened for this command (here-strings),
    *                     removed together with the bridging ones
    * @returns The exit code from the function
+   * @throws RedirectionError when a file cannot be opened, before `fn` runs if
+   *         the host has `openToFile`, or cannot be written to its end
    */
   private async withFileBridging(ctx: ExecContextIf, fn: () => Promise<number>, extraPipes: string[] = []): Promise<number> {
     const pipes: string[] = [...extraPipes];
-    const bridges: Promise<void>[] = [];
+    const copies: FileCopy[] = [];
+    const before = this.stderrBefore.get(ctx);
     let stdoutPipe: string | null = null;
-    let stderrPipe: string | null = null;
 
     try {
-      // Handle stdin redirection from file
-      const stdin = ctx.getStdin();
-      if (stdin !== CLOSED_FD && !this.shell.isPipe(stdin)) {
-        const pipe = await this.shell.pipeOpen();
-        pipes.push(pipe);
-        // Start reading from file in background (will close pipe when done)
-        this.shell.pipeFromFile(ctx, stdin, pipe).catch((err) => console.error('Failed to read from file:', err));
-        ctx.redirectStdin(pipe);
-      }
-
       // Handle stdout redirection to file
       const stdout = ctx.getStdout();
       if (stdout !== CLOSED_FD && !this.shell.isPipe(stdout)) {
         stdoutPipe = await this.shell.pipeOpen();
         pipes.push(stdoutPipe);
-        const stdoutAppend = ctx.getStdoutAppend();
-        // Start writing to file in background (will complete when pipe is closed)
-        bridges.push(handled(this.shell.pipeToFile(ctx, stdoutPipe, stdout, stdoutAppend)));
+        copies.push(await this.copyToFile(ctx, stdoutPipe, stdout, ctx.getStdoutAppend(), before?.stdout));
         ctx.redirectStdout(stdoutPipe);
       }
 
@@ -3343,33 +3360,101 @@ export class AstExecutor {
       if (stdoutPipe && stderr === stdout) {
         ctx.redirectStderr(stdoutPipe);
       } else if (stderr !== CLOSED_FD && !this.shell.isPipe(stderr)) {
-        stderrPipe = await this.shell.pipeOpen();
+        const stderrPipe = await this.shell.pipeOpen();
         pipes.push(stderrPipe);
-        const stderrAppend = ctx.getStderrAppend();
-        bridges.push(handled(this.shell.pipeToFile(ctx, stderrPipe, stderr, stderrAppend)));
+        copies.push(await this.copyToFile(ctx, stderrPipe, stderr, ctx.getStderrAppend(), before?.stderr));
         ctx.redirectStderr(stderrPipe);
       }
 
-      // Execute the function
+      // Handle stdin redirection from file, once the command is known to run: a
+      // refused one takes nothing from what it would have read
+      const stdin = ctx.getStdin();
+      if (stdin !== CLOSED_FD && !this.shell.isPipe(stdin)) {
+        const pipe = await this.shell.pipeOpen();
+        pipes.push(pipe);
+        // Start reading from file in background (will close pipe when done)
+        this.shell.pipeFromFile(ctx, stdin, pipe).catch((err) => console.error('Failed to read from file:', err));
+        ctx.redirectStdin(pipe);
+      }
+
       const code = await fn();
 
-      // Close output pipes to signal EOF to pipeToFile
-      if (stdoutPipe) {
-        await this.shell.pipeClose(stdoutPipe);
-      }
-      if (stderrPipe) {
-        await this.shell.pipeClose(stderrPipe);
+      // Close output pipes to signal EOF, and wait for the files to have it all
+      for (const { pipe } of copies) {
+        await this.shell.pipeClose(pipe);
       }
 
-      // Wait for bridges to complete
-      await Promise.all(bridges);
+      try {
+        await Promise.all(copies.map((copy) => copy.done));
+      } catch (err) {
+        if (err instanceof RedirectionError && (isExitSignal(code) || isReturnSignal(code) || isLoopControl(code))) err.control = code;
+
+        throw err;
+      }
 
       return code;
+    } catch (err) {
+      // A pipe broke because its file failed: that is what ended the command
+      const failure = err instanceof BrokenPipeError ? copies.find((copy) => copy.failure !== undefined)?.failure ?? err : err;
+
+      // The command's other file gets what was written to it
+      if (failure instanceof RedirectionError) {
+        for (const { pipe, done } of copies) {
+          await this.shell.pipeClose(pipe).catch(() => {});
+          await done.catch(() => {});
+        }
+      }
+
+      throw failure;
     } finally {
       for (const pipe of pipes) {
         await this.releaseTemporary(pipe);
       }
     }
+  }
+
+  /**
+   * Copy `pipe` into the file at `path` up to its end. A file the host cannot
+   * open rejects here, given `openToFile`, and one that fails later rejects
+   * `done` and leaves the pipe without a reader, so that a command still writing
+   * to it ends.
+   *
+   * @param stderr - Where stderr pointed as the redirection was made, for the complaint
+   */
+  private async copyToFile(ctx: ExecContextIf, pipe: string, path: string, append: boolean, stderr?: StderrTarget): Promise<FileCopy> {
+    const failed = (err: unknown, opened: boolean): unknown => {
+      const failure = this.fileFailure(ctx, path, err);
+
+      if (failure instanceof RedirectionError && stderr) {
+        failure.stderr = stderr.name;
+        // What the command wrote there by now stays
+        failure.stderrAppend = stderr.append || opened;
+      }
+
+      return failure;
+    };
+    let copied: Promise<void>;
+
+    if (this.shell.openToFile) {
+      try {
+        ({ copied } = await this.shell.openToFile(ctx, pipe, path, append));
+      } catch (err) {
+        throw failed(err, false);
+      }
+    } else {
+      copied = this.shell.pipeToFile(ctx, pipe, path, append);
+    }
+
+    const copy: FileCopy = { pipe, done: Promise.resolve() };
+
+    copy.done = handled(copied.catch(async (err) => {
+      copy.failure = failed(err, true);
+      await this.shell.pipeCloseRead?.(pipe).catch(() => {});
+
+      throw copy.failure;
+    }));
+
+    return copy;
   }
 
   /**
@@ -3424,7 +3509,7 @@ export class AstExecutor {
     try {
       pipes = await this.applyRedirections(ctx, [redirect]);
     } catch (err) {
-      return await this.noClobberStatus(err, ctx);
+      return await this.redirectionStatus(err, ctx);
     }
 
     return await this.withFileBridging(ctx, async () => {
@@ -4008,11 +4093,11 @@ export class AstExecutor {
   }
 
   /**
-   * The status a command takes when `set -C` refused one of its redirections:
-   * 1, with the reason on stderr, and the shell carries on. Rethrows anything
-   * else.
+   * The status a command takes when one of its redirections could not be made,
+   * or its file not written: 1, with the reason on stderr, and the shell carries
+   * on. Rethrows anything else.
    */
-  protected async noClobberStatus(err: unknown, ctx: ExecContextIf, bang = false): Promise<number> {
+  protected async redirectionStatus(err: unknown, ctx: ExecContextIf, bang = false): Promise<number> {
     if (!(err instanceof RedirectionError)) {
       throw err;
     }
@@ -4021,14 +4106,24 @@ export class AstExecutor {
     if (err.stderr !== undefined && err.stderr !== ctx.getStderr()) {
       const said = ctx.spawnContext();
 
-      said.redirectStderr(err.stderr);
-      await this.withFileBridging(said, async () => {
-        await this.diagnose(said, err.message);
-        return 0;
-      });
+      said.redirectStderr(err.stderr, err.stderrAppend);
+
+      try {
+        await this.withFileBridging(said, async () => {
+          await this.diagnose(said, err.message);
+          return 0;
+        });
+      } catch (refused) {
+        // `2>/ro/a >/ro/b`: stderr's own file, before it, is the one that failed
+        if (!(refused instanceof RedirectionError)) throw refused;
+
+        await this.diagnose(ctx, refused.message);
+      }
     } else {
       await this.diagnose(ctx, err.message);
     }
+
+    if (err.control !== undefined) return err.control;
 
     return bang ? 0 : this.applyErrexit(1, ctx);
   }
@@ -4053,7 +4148,7 @@ export class AstExecutor {
     try {
       redirectPipes = await this.applyRedirections(ctx, node.redirections, subs);
     } catch (err) {
-      return await this.noClobberStatus(err, parentCtx);
+      return await this.redirectionStatus(err, parentCtx);
     }
 
     let lastCode = 0;
@@ -4088,6 +4183,8 @@ export class AstExecutor {
       // loop's is — each command opening it again would truncate what the one before wrote
       return node.redirections?.length ? await this.withFileBridging(ctx, runAll) : await runAll();
     } catch (err) {
+      if (err instanceof RedirectionError) return await this.redirectionStatus(err, parentCtx);
+
       throw node.redirections?.length ? await this.reportedWithin(err, ctx) : err;
     } finally {
       await this.finishProcessSubstitutions(subs, ctx);
@@ -4195,12 +4292,14 @@ export class AstExecutor {
     try {
       redirectPipes = await this.applyRedirections(ctx, node.redirections, subs);
     } catch (err) {
-      return await this.noClobberStatus(err, parentCtx);
+      return await this.redirectionStatus(err, parentCtx);
     }
 
     try {
       return await this.withFileBridging(ctx, () => fn(ctx), redirectPipes);
     } catch (err) {
+      if (err instanceof RedirectionError) return await this.redirectionStatus(err, parentCtx);
+
       throw await this.reportedWithin(err, ctx);
     } finally {
       await this.finishProcessSubstitutions(subs, ctx);
