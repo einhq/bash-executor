@@ -307,3 +307,11 @@ export class BrokenPipeError extends BashExecutorError {
     this.name = 'BrokenPipeError';
   }
 }
+
+/** A file test of `[[ ]]` the host could not answer: the command fails with status 2, whatever its condition makes of the test. */
+export class FileTestError extends BashExecutorError {
+  constructor(message: string) {
+    super(message, { code: 'E_FILE_TEST' });
+    this.name = 'FileTestError';
+  }
+}

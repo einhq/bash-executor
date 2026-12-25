@@ -351,3 +351,29 @@ Deno.test('[[ ]] file tests ask the host, as test does', async (t) => {
     assertEquals(shell.asked, ['NEWER_THAN a b', 'OLDER_THAN a b', 'SAME_DEVICE_AND_INODE a b']);
   });
 });
+
+Deno.test('a file test the host cannot answer is an error of its one command', async (t) => {
+  class FailingShell extends TestShell {
+    override async testPath(ctx: Parameters<TestShell['testPath']>[0], path: string, op: string): Promise<boolean> {
+      if (path.startsWith('/broken')) throw new Error('connection terminated');
+      return await super.testPath(ctx, path, op);
+    }
+  }
+  const run = (script: string) => new FailingShell().runAndCapture(script);
+
+  await t.step('[[ ]] is 2, negated or not, and the script goes on', async () => {
+    const result = await run('[[ -e /broken ]]; echo $?; [[ ! -e /broken ]]; echo $?; [[ -e /broken || -e / ]] || echo no; [[ /broken -nt / ]]; echo $?');
+    assertEquals(result.stdout, '2\n2\nno\n2\n');
+    assertEquals(result.stderr, '[[: /broken: connection terminated\n'.repeat(4));
+  });
+
+  await t.step('cd and pushd are 1, and stay where they are', async () => {
+    const result = await run('cd /; cd /broken; echo $? $PWD; pushd /broken; echo $? $PWD');
+    assertEquals(result.stdout, '1 /\n1 /\n');
+    assertEquals(result.stderr.split('connection terminated').length, 3);
+  });
+
+  await t.step('a pattern matches nothing there', async () => {
+    assertEquals((await run('echo /broken*/x; echo on')).stdout, '/broken*/x\non\n');
+  });
+});

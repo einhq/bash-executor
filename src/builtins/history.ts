@@ -40,9 +40,10 @@ async function writeFile(ctx: ExecContextIf, shell: ShellIf, path: string, text:
 /** The text of a file, or undefined when there is none to read. */
 async function readFile(ctx: ExecContextIf, shell: ShellIf, path: string): Promise<string | undefined> {
   if (!shell.readFile) return undefined;
-  if (shell.testPath && !await shell.testPath(ctx, path, 'EXISTS')) return undefined;
 
   try {
+    if (shell.testPath && !await shell.testPath(ctx, path, 'EXISTS')) return undefined;
+
     return await shell.readFile(ctx, path);
   } catch {
     return undefined;

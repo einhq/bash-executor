@@ -124,7 +124,11 @@ export const cdBuiltin: BuiltinHandler = async (ctx, args, shell) => {
 
 /** Why a path is no directory to change to, as the system says it, or undefined when it is one. */
 async function notADirectory(ctx: ExecContextIf, shell: ShellIf, path: string): Promise<string | undefined> {
-  if (!shell.testPath || await shell.testPath(ctx, path, 'DIRECTORY')) return undefined;
+  try {
+    if (!shell.testPath || await shell.testPath(ctx, path, 'DIRECTORY')) return undefined;
 
-  return await shell.testPath(ctx, path, 'EXISTS') ? 'Not a directory' : 'No such file or directory';
+    return await shell.testPath(ctx, path, 'EXISTS') ? 'Not a directory' : 'No such file or directory';
+  } catch (error) {
+    return (error instanceof Error ? error.message : String(error)).split('\n')[0];
+  }
 }

@@ -512,7 +512,8 @@ export interface ShellIf {
    * @param path - The path to check.
    * @param op - The test operation to check.
    * @param path2 - Optional second path which is needed for some test operations.
-   * @returns If the path passed the operation test or not.
+   * @returns If the path passed the operation test or not. Rejects when the host cannot tell: `test`
+   * and `[[ ]]` then fail with status 2 and `cd` with 1, each with the reason on stderr.
    */
   testPath?: (ctx: ExecContextIf, path: string, op: PathTestOperation, path2?: string) => Promise<boolean>;
 }

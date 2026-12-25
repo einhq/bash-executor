@@ -80,6 +80,7 @@ import {
   BROKEN_PIPE_STATUS,
   BrokenPipeError,
   CommandAbortError,
+  FileTestError,
   GlobNoMatchError,
   NoClobberError,
   ReadonlyVariableError,
@@ -4984,7 +4985,7 @@ export class AstExecutor {
 
   /**
    * Executes a [[ conditional ]] command.
-   * Returns 0 if the condition is true, 1 if false.
+   * Returns 0 if the condition is true, 1 if false, 2 if a file test could not be answered.
    */
   protected async executeConditionalCommand(node: AstNodeConditionalCommand, ctx: ExecContextIf): Promise<number> {
     let result: boolean;
@@ -4996,6 +4997,12 @@ export class AstExecutor {
     try {
       result = await this.evaluateConditionalExpression(node.conditionAST, ctx);
     } catch (err) {
+      if (err instanceof FileTestError) {
+        await this.diagnose(ctx, `[[: ${err.message}`);
+
+        return this.applyErrexit(2, ctx);
+      }
+
       // An arithmetic operand that is no expression fails the test, and says so
       if (!(err instanceof ArithmeticSyntaxError || err instanceof ArithmeticError)) throw err;
 
@@ -5270,7 +5277,11 @@ export class AstExecutor {
   private async fileTest(ctx: ExecContextIf, op: string, path: string, other?: string): Promise<boolean> {
     if (!this.shell.testPath) throw new Error(`'${op}' could not be evaluated, testPath is not defined in shell`);
 
-    return await this.shell.testPath(ctx, path, PATH_TEST_OPERATOR_MAP[op === '-a' ? '-e' : op], other);
+    try {
+      return await this.shell.testPath(ctx, path, PATH_TEST_OPERATOR_MAP[op === '-a' ? '-e' : op], other);
+    } catch (err) {
+      throw new FileTestError(`${path}: ${err instanceof Error ? err.message : err}`);
+    }
   }
 
   /**
@@ -7089,9 +7100,9 @@ export class AstExecutor {
       }
 
       // A path is asked after, not looked for in a listing: a directory may be searched but not read
-      const stat = this.shell.testPath
-        ? async (path: string) => await this.shell.testPath!(ctx, path, 'EXISTS') ? { directory: await this.shell.testPath!(ctx, path, 'DIRECTORY') } : null
-        : undefined;
+      // One the host cannot answer for matches nothing, as a directory it cannot list does
+      const is = (path: string, op: 'EXISTS' | 'DIRECTORY') => this.shell.testPath!(ctx, path, op).catch(() => false);
+      const stat = this.shell.testPath ? async (path: string) => await is(path, 'EXISTS') ? { directory: await is(path, 'DIRECTORY') } : null : undefined;
       const matches = await expandPattern(pattern, (dir) => this.shell.readDirectory!(ctx, dir), options, stat);
 
       if (matches.length > 0) {

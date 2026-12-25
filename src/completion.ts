@@ -297,7 +297,7 @@ export async function pathWords(ctx: ExecContextIf, shell: ShellIf, word: string
   const dirs: string[] = [];
 
   for (const path of paths) {
-    if (await shell.testPath?.(ctx, path, 'DIRECTORY')) dirs.push(path);
+    if (await shell.testPath?.(ctx, path, 'DIRECTORY').catch(() => false)) dirs.push(path);
   }
 
   return dirs;
@@ -319,7 +319,7 @@ async function commandFiles(ctx: ExecContextIf, shell: ShellIf, word: string): P
     const names = await Promise.all(paths.map(async (path) => {
       const name = path.slice(path.lastIndexOf('/') + 1);
 
-      return name !== `${escaped}*` && (await shell.testPath?.(ctx, path, 'EXECUTABLE') ?? true) ? name : undefined;
+      return name !== `${escaped}*` && (await shell.testPath?.(ctx, path, 'EXECUTABLE').catch(() => false) ?? true) ? name : undefined;
     }));
 
     return names.filter((name) => name !== undefined);

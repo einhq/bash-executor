@@ -133,7 +133,7 @@ async function findSourcePath(ctx: ExecContextIf, shell: ShellIf, filename: stri
     for (const dir of path.split(':')) {
       const candidate = `${dir || '.'}/${filename}`;
 
-      if (await shell.testPath(ctx, candidate, 'REGULAR_FILE')) return candidate;
+      if (await shell.testPath(ctx, candidate, 'REGULAR_FILE').catch(() => false)) return candidate;
     }
 
     if (ctx.getShellOption('posix')) return undefined;
